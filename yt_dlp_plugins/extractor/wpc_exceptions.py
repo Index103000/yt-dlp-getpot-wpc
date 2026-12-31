@@ -12,6 +12,10 @@ class WPCError(Exception):
     pass
 
 
+class WebPoClientUnavailable(WPCError):
+    """页面已载入，但在等待期限内无法确认客户端可用。不能据此判定网络代理有故障。"""
+
+
 class WPCRejectedRequest(WPCError):
     """
     表示该请求被 WPC 拒绝，不应该启动浏览器。

@@ -11,8 +11,9 @@
 - Provider 名称仍为 `wpc`。与 bgutil 同时存在时，它可能没有被实际调用；专项测试应在独立进程中限定提供方，
   验证真实返回和缓存命中，不修改生产偏好或全局配置。
 - 真实测试请使用独立 `XDG_CACHE_HOME`，只清理本次创建的 profile、扩展、缓存与浏览器 PID。
-  旧 boot 脚本的 `--mint-test` 会打印原始 Token，provider 的 trace 也包含 Token；
-  报告应仅保留长度/摘要、来源、耗时和成功状态，不能原样保存这些输出。
+  就绪日志已省略页面地址、正文和令牌原文。不要公开原始调试日志、代理认证信息或浏览器数据。
+
+**当前状态**　2026-12-31 的 Web 访客会话复测未通过，WPC 暂不启用。参见[同页面对照与恢复条件](../../README.md#wpc-readiness)。下方 11 月记录仅反映当时的登录态测试。
 
 ```bash
 .venv/bin/python -B scripts/test/test_wpc_compatibility.py
@@ -229,7 +230,7 @@ python ./scripts/test/test_wpc_browser_boot.py `
    - 使用临时 profile 和 ext。
    - 激活 MV3 代理扩展（带认证代理）。
 3. 浏览器访问 `https://ipinfo.io/ip` 或指定 URL。
-4. 收集页面诊断信息（href、title、readyState、ytcfg、WebPoClient）。
+4. 与插件共用就绪检查，记录文档状态、是否为浏览器错误页、ytcfg、实验标志和 WebPoClient 是否可用。页面地址、正文和令牌内容不写入就绪日志。
 5. 可选 mint 测试：
    - 调用 WebPoClient.mws()。
 6. 比对 requests IP 与浏览器 IP。

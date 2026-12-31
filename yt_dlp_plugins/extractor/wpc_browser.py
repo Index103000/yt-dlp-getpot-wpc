@@ -27,7 +27,7 @@ from yt_dlp_plugins.extractor.proxy_auth_ext_v3 import (
     proxy_server_without_auth,
 )
 from yt_dlp_plugins.extractor.resource_gate import ResourceGate
-from yt_dlp_plugins.extractor.wpc_exceptions import WPCError, WPCRejectedRequest
+from yt_dlp_plugins.extractor.wpc_exceptions import WPCError, WPCRejectedRequest, WebPoClientUnavailable
 from yt_dlp_plugins.extractor.wpc_launch_guard import WPCLaunchGuard
 from yt_dlp_plugins.extractor.wpc_paths import (
     get_wpc_browser_runtime_root_dir,
@@ -43,6 +43,10 @@ from yt_dlp_plugins.extractor.wpc_runtime_config import WPC_RUNTIME_CONFIG
 
 # WebPoClient 轮询等待间隔。
 WEB_PO_BACKOFF_SECONDS = 1.0
+
+# 只供诊断。缺少实验对象或标志时让结果保持未知，不能将未知解释为已启用。
+EXPERIMENT_FLAG_JS = "window.top['ytcfg']?.get?.('EXPERIMENT_FLAGS')?.bg_st_hr"
+
 
 # YouTube WPC 初始化页。
 #
@@ -179,7 +183,7 @@ async def _safe_evaluate(tab, js: str):
 
     返回：
     - (True, value)
-    - (False, error_repr)
+    - (False, 错误类型)，不返回页面或脚本内容。
 
     为什么需要：
     - 页面加载早期 evaluate 可能失败；
@@ -189,9 +193,12 @@ async def _safe_evaluate(tab, js: str):
     """
     try:
         value = await tab.evaluate(js)
+        # nodriver 可能将脚本异常作为结果返回，而非抛出 Python 异常。
+        if isinstance(value, cdp.runtime.ExceptionDetails):
+            return False, "ExceptionDetails"
         return True, value
     except Exception as e:
-        return False, repr(e)
+        return False, type(e).__name__
 
 
 # =============================================================================
@@ -221,7 +228,6 @@ async def collect_page_diagnostics(tab) -> dict[str, object]:
 
     return {
         "href": await _eval("location.href"),
-        "title": await _eval("document.title"),
         "readyState": await _eval("document.readyState"),
         "ytcfg_exists": await _eval(
             "!!window.top['ytcfg'] && typeof window.top['ytcfg'].get === 'function'"
@@ -229,10 +235,7 @@ async def collect_page_diagnostics(tab) -> dict[str, object]:
         "webpo_exists": await _eval(
             "!!window.top['havuokmhhs-0']?.bevasrs?.wpc"
         ),
-        "bg_st_hr_enabled": await _eval(
-            "!window.top['ytcfg']?.get('EXPERIMENT_FLAGS') "
-            "|| !!ytcfg.get('EXPERIMENT_FLAGS')?.bg_st_hr"
-        ),
+        "bg_st_hr_enabled": await _eval(EXPERIMENT_FLAG_JS),
         "body_preview": await _eval(
             "document.body ? document.body.innerText.slice(0, 1000) : ''"
         ),
@@ -280,28 +283,16 @@ def _is_chrome_error_page(diagnostics: dict[str, object]) -> bool:
 
 
 def _format_page_diagnostics(diagnostics: dict[str, object]) -> str:
-    """
-    将页面诊断信息压缩成适合日志和异常的信息。
+    """只输出就绪状态。页面地址和正文仅在本机用于判断浏览器错误页。"""
+    state = diagnostics.get("readyState")
+    if state not in ("interactive", "loading", "complete"):
+        state = None
+    fields = [f"readyState={state!r}", f"error_page={_is_chrome_error_page(diagnostics)}"]
+    for name in ("ytcfg_exists", "webpo_exists", "bg_st_hr_enabled"):
+        value = diagnostics.get(name)
+        fields.append(f"{name}={value if isinstance(value, bool) else None!r}")
+    return "; ".join(fields)
 
-    注意：
-    - body_preview 最多 1000 字符；
-    - 不包含代理密码；
-    - 用于 WPCError，方便线上 systemd 日志定位。
-    """
-    return (
-        f"href={diagnostics.get('href')!r}; "
-        f"title={diagnostics.get('title')!r}; "
-        f"readyState={diagnostics.get('readyState')!r}; "
-        f"ytcfg_exists={diagnostics.get('ytcfg_exists')!r}; "
-        f"webpo_exists={diagnostics.get('webpo_exists')!r}; "
-        f"bg_st_hr_enabled={diagnostics.get('bg_st_hr_enabled')!r}; "
-        f"body_preview={diagnostics.get('body_preview')!r}"
-    )
-
-
-# =============================================================================
-# 浏览器 ready 检查
-# =============================================================================
 
 async def wait_browser_ready(
     browser,
@@ -893,46 +884,29 @@ def is_browser_available(
 # WebPoClient 可用性检查与 mint
 # =============================================================================
 
-async def get_webpo_client_path(tab, logger):
+async def get_webpo_client_path(tab, logger, *, timeout_seconds: float | None = None,
+                                interval_seconds: float = WEB_PO_BACKOFF_SECONDS) -> str | bool:
+    """在当前标签页等待上游约定的客户端，供浏览器手测与插件共用。
+
+    :param tab: 已完成页面初始化的浏览器标签页。
+    :param logger: 插件或独立手测日志对象。
+    :param timeout_seconds: 手测可指定等待上限，未传时使用 WPC 运行时配置。
+    :param interval_seconds: 相邻两次状态采样的间隔秒数。
+    :return: 就绪时返回原始路径，正常探测到不可用直至超时则返回 False。
+    :raises WebPoClientUnavailable: 未能得到任何有效的布尔探测结果。
     """
-    等待页面中的 WebPoClient 可用，并返回对应的 JS 访问路径。
-
-    当前 WPC 使用的路径：
-        window.top['havuokmhhs-0']?.bevasrs?.wpc
-
-    参数：
-    - tab:
-        nodriver 页面对象。
-    - logger:
-        日志对象。
-
-    返回：
-    - str:
-        WebPoClient 的 JS 路径表达式。
-    - False:
-        在超时时间内未找到。
-
-    注意：
-    - 这里不直接抛异常；
-    - mint_po_token() 会根据返回值抛 WPCError。
-    """
-    # todo: dynamically extract
-    # note: this assumes "bg_st_hr" experiment is enabled
+    # 与上游使用同一就绪条件。页面加载和实验开关均不能替代实际的客户端可用性判断。
     webpo_client_path = "window.top['havuokmhhs-0']?.bevasrs?.wpc"
 
-    timeout_seconds = WPC_RUNTIME_CONFIG.browser_timeout.webpo_client_wait_seconds
+    if timeout_seconds is None:
+        timeout_seconds = WPC_RUNTIME_CONFIG.browser_timeout.webpo_client_wait_seconds
     deadline = time.monotonic() + timeout_seconds
     started_at = time.monotonic()
-
-    bg_st_hr_js = (
-        "!window.top['ytcfg']?.get('EXPERIMENT_FLAGS') "
-        "|| !!ytcfg.get('EXPERIMENT_FLAGS')?.bg_st_hr"
-    )
 
     last_webpo_value = None
     last_experiment_value = None
     last_ready_state = None
-    last_href = None
+    observed_boolean = False
 
     while time.monotonic() < deadline:
         ok_webpo, webpo_exists = await _safe_evaluate(
@@ -940,41 +914,21 @@ async def get_webpo_client_path(tab, logger):
             f"!!{webpo_client_path}",
         )
 
-        ok_exp, experiment_enabled = await _safe_evaluate(
-            tab,
-            bg_st_hr_js,
-        )
-
-        ok_ready, ready_state = await _safe_evaluate(
-            tab,
-            "document.readyState",
-        )
-
-        ok_href, href = await _safe_evaluate(
-            tab,
-            "location.href",
-        )
-
-        if ok_webpo:
-            last_webpo_value = webpo_exists
-
-        if ok_exp:
-            last_experiment_value = experiment_enabled
-
-        if ok_ready:
-            last_ready_state = ready_state
-
-        if ok_href:
-            last_href = href
+        # 未定义、执行异常和正常的 false 分开记录。实验标志只用于说明环境。
+        ok_webpo = ok_webpo and isinstance(webpo_exists, bool)
+        observed_boolean |= ok_webpo
+        last_webpo_value = webpo_exists if ok_webpo else None
+        ok_exp, experiment_enabled = await _safe_evaluate(tab, EXPERIMENT_FLAG_JS)
+        last_experiment_value = experiment_enabled if ok_exp and isinstance(experiment_enabled, bool) else None
+        ok_ready, ready_state = await _safe_evaluate(tab, "document.readyState")
+        last_ready_state = ready_state if ok_ready and ready_state in ("loading", "interactive", "complete") else None
 
         logger.debug(
             "[webpo-ready] "
-            f"webpo_ok={ok_webpo}; webpo_exists={webpo_exists!r}; "
-            f"bg_st_hr_ok={ok_exp}; bg_st_hr_enabled={experiment_enabled!r}; "
-            f"ready_ok={ok_ready}; readyState={ready_state!r}; "
-            f"href_ok={ok_href}; href={href!r}; "
-            f"elapsed={time.monotonic() - started_at:.2f}s; "
-            f"timeout={timeout_seconds}s"
+            f"webpo_ok={ok_webpo}; webpo_exists={last_webpo_value!r}; "
+            f"bg_st_hr_ok={ok_exp}; bg_st_hr_enabled={last_experiment_value!r}; "
+            f"ready_ok={ok_ready}; readyState={last_ready_state!r}; "
+            f"elapsed={time.monotonic() - started_at:.2f}s; timeout={timeout_seconds}s"
         )
 
         if ok_webpo and webpo_exists is True:
@@ -987,7 +941,7 @@ async def get_webpo_client_path(tab, logger):
                 once=True,
             )
 
-        await asyncio.sleep(WEB_PO_BACKOFF_SECONDS)
+        await asyncio.sleep(min(interval_seconds, max(0.0, deadline - time.monotonic())))
 
     logger.debug(
         "[webpo-ready] "
@@ -996,9 +950,11 @@ async def get_webpo_client_path(tab, logger):
         f"last_webpo_value={last_webpo_value!r}; "
         f"last_bg_st_hr_enabled={last_experiment_value!r}; "
         f"last_ready_state={last_ready_state!r}; "
-        f"last_href={last_href!r}"
+        f"observed_boolean={observed_boolean}"
     )
 
+    if not observed_boolean:
+        raise WebPoClientUnavailable("WebPoClient availability check failed without a boolean result")
     return False
 
 
@@ -1035,7 +991,7 @@ async def mint_po_token(
     webpo_client_path = await get_webpo_client_path(tab, logger)
 
     if not webpo_client_path:
-        raise WPCError("Could not find WebPoClient in browser")
+        raise WebPoClientUnavailable("Could not find WebPoClient in browser")
 
     mws_params = {
         "c": content_binding,
@@ -1070,7 +1026,7 @@ async def mint_po_token(
             timeout_seconds=min(remaining_seconds, timeout_seconds),
             timeout_message=(
                 "Timed out executing WebPoClient.mws in browser. "
-                f"timeout_seconds={timeout_seconds}, content_binding={content_binding}"
+                f"timeout_seconds={timeout_seconds}"
             ),
         )
 
@@ -1093,7 +1049,7 @@ async def mint_po_token(
 
 async def launch_browser(config, *, logger):
     """
-    启动浏览器并完成页面初始化，强制代理扩展激活成功。
+    启动浏览器并完成页面初始化，使用认证代理扩展时必须确认激活成功。
 
     返回：
     - 已初始化完成的浏览器实例。
@@ -1102,7 +1058,7 @@ async def launch_browser(config, *, logger):
     1. 启动浏览器；
     2. 等待 browser/main_tab ready；
     3. 尽力清理 cookies；
-    4. 强制激活 MV3 代理扩展；
+    4. 仅在配置了认证代理扩展时强制激活；
     5. 打开 YouTube；
     6. 等 document.readyState；
     7. 等 ytcfg 可用；
@@ -1147,53 +1103,21 @@ async def launch_browser(config, *, logger):
         # 此时不能因为清理 cookie 失败就终止 WPC。
         await best_effort_clear_cookies(browser, logger=logger)
 
-        # ------------------- 强制激活代理扩展 -------------------
-        # 激活 MV3 代理扩展
-        # - 测试已经证明：只传 --load-extension 时，浏览器可能不走代理；
-        # - 调用 health 激活后，浏览器代理才会生效；
-        # - 所以该步骤虽然不一定要立刻抛异常，但必须记录状态，并影响后续诊断。
-        #
-        # 注意：
-        # - 生产链路通常不要传 proxy_url；
-        # - proxy_url 非空会触发 health 页面动态切换代理，可能引入 need_restart 语义；
-        # - WPC 一次性浏览器中，代理配置已经写入 wpc_sw.js，通常只需要“激活”，不需要“切换”。
-        # -------------------------------------------------------------------------
-        proxy_extension_activation_id = ""
-        proxy_extension_activation_error = ""
-
-        try:
-            proxy_extension_activation_id = await maybe_activate_proxy_extension(
-                browser,
-                timeout=getattr(
-                    WPC_RUNTIME_CONFIG,
-                    "proxy_extension_activation_seconds",
-                    3.0,
-                ),
-                visible_probe=False,
-                proxy_url="",  # 生产环境只唤醒，不切换代理
-            )
-
-            if not proxy_extension_activation_id:
-                proxy_extension_activation_error = (
-                    "proxy extension activation returned empty extension_id"
+        # 直连和不带认证的代理不会创建 MV3 扩展，不能要求它们返回扩展 ID。
+        # 认证代理必须完成激活后才允许打开页面，激活失败时不得静默改为直连。
+        if any(arg.startswith("--load-extension=") for arg in getattr(config, "browser_args", ())):
+            try:
+                extension_id = await maybe_activate_proxy_extension(
+                    browser,
+                    timeout=getattr(WPC_RUNTIME_CONFIG, "proxy_extension_activation_seconds", 3.0),
+                    visible_probe=False,
+                    proxy_url="",
                 )
-                raise WPCError(
-                    "MV3 proxy extension failed to activate | no extension_id returned"
-                )
-
-            logger.debug(
-                "[wpc-proxy-auth] proxy extension successfully activated "
-                f"| extension_id={proxy_extension_activation_id}"
-            )
-
-        except WPCError:
-            raise
-        except Exception as e:
-            proxy_extension_activation_error = repr(e)
-            raise WPCError(
-                "MV3 proxy extension activation failed, cannot proceed with browser launch | "
-                f"error={proxy_extension_activation_error}"
-            ) from e
+            except Exception as exc:
+                raise WPCError(f"MV3 proxy extension activation failed ({type(exc).__name__})") from exc
+            if not extension_id:
+                raise WPCError("MV3 proxy extension failed to activate | no extension_id returned")
+            logger.debug("[wpc-proxy-auth] proxy extension successfully activated")
 
         # ------------------- 打开 YouTube 页面 -------------------
         try:
@@ -1208,18 +1132,12 @@ async def launch_browser(config, *, logger):
         except Exception as e:
             raise WPCError(
                 "failed to load YouTube page in browser "
-                f"| proxy_extension_activation_id={proxy_extension_activation_id!r} "
-                f"| proxy_extension_activation_error={proxy_extension_activation_error!r} "
                 f"| caused_by={e!r}"
             ) from e
 
         main_tab = getattr(browser, "main_tab", None)
         if main_tab is None:
-            raise WPCError(
-                "browser.main_tab is None after browser.get "
-                f"| proxy_extension_activation_id={proxy_extension_activation_id!r} "
-                f"| proxy_extension_activation_error={proxy_extension_activation_error!r}"
-            )
+            raise WPCError("browser.main_tab is None after browser.get")
 
         diagnostics = await collect_page_diagnostics(main_tab)
         logger.debug(
@@ -1230,8 +1148,6 @@ async def launch_browser(config, *, logger):
         if _is_chrome_error_page(diagnostics):
             raise WPCError(
                 "YouTube opened as Chromium error page "
-                f"| proxy_extension_activation_id={proxy_extension_activation_id!r} "
-                f"| proxy_extension_activation_error={proxy_extension_activation_error!r} "
                 f"| diagnostics={_format_page_diagnostics(diagnostics)}"
             )
 
@@ -1246,8 +1162,6 @@ async def launch_browser(config, *, logger):
         except Exception as e:
             raise WPCError(
                 "failed while waiting document ready "
-                f"| proxy_extension_activation_id={proxy_extension_activation_id!r} "
-                f"| proxy_extension_activation_error={proxy_extension_activation_error!r} "
                 f"| caused_by={e!r}"
             ) from e
 
@@ -1260,8 +1174,6 @@ async def launch_browser(config, *, logger):
         if _is_chrome_error_page(diagnostics):
             raise WPCError(
                 "YouTube became Chromium error page after document ready "
-                f"| proxy_extension_activation_id={proxy_extension_activation_id!r} "
-                f"| proxy_extension_activation_error={proxy_extension_activation_error!r} "
                 f"| diagnostics={_format_page_diagnostics(diagnostics)}"
             )
 
@@ -1276,15 +1188,13 @@ async def launch_browser(config, *, logger):
         except Exception as e:
             raise WPCError(
                 "failed while waiting ytcfg "
-                f"| proxy_extension_activation_id={proxy_extension_activation_id!r} "
-                f"| proxy_extension_activation_error={proxy_extension_activation_error!r} "
                 f"| caused_by={e!r}"
             ) from e
 
         # 只有完整初始化成功后，才把 browser 交给外层。
         return browser
 
-    except Exception:
+    except (Exception, asyncio.CancelledError):
         # 关键修复：
         # 如果 browser 已经启动，但初始化过程失败，
         # 必须在这里关闭，否则外层拿不到 browser 引用，会残留 Chromium。
@@ -1715,12 +1625,14 @@ def mint_po_token_once(
         # - 交给 getpot_wpc.py 映射为 PoTokenProviderRejectedRequest。
         raise
 
+    except WebPoClientUnavailable:
+        # 页面就绪后客户端仍不可用，交由提供器按请求维度冷却，避免误封整个代理。
+        raise
     except WPCError as e:
         # ============================================================
         # 代理失败记录。
         #
-        # 只要本次 WPC 使用了 proxy，并且浏览器链路失败，
-        # 就认为当前代理对 WPC 不可用。
+        # 客户端缺失已在上面处理。其余浏览器链路失败沿用原来的代理保护。
         #
         # 这样下一次同 proxy_url 进入 mint_po_token_once() 时，
         # 会在启动浏览器前直接短路。

@@ -19,6 +19,10 @@ from urllib.parse import urlparse
 import nodriver
 from nodriver import cdp, start
 
+# 从当前源码加载就绪逻辑，避免解释器中上一次安装的插件与手测结果不一致。
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+from yt_dlp_plugins.extractor import wpc_browser
+from yt_dlp_plugins.extractor.wpc_exceptions import WebPoClientUnavailable
 from yt_dlp_plugins.extractor.proxy_auth_ext_v3 import (
     parse_proxy_url,
     proxy_has_auth,
@@ -239,72 +243,12 @@ def setup_proxy_for_browser_args(
     return [f"--load-extension={runtime_dirs.ext_dir}"], True
 
 
-async def safe_evaluate(tab, js: str, *, await_promise: bool = False) -> tuple[bool, Any]:
-    """
-    安全执行 tab.evaluate。
-
-    返回：
-    - (True, value)
-    - (False, error_repr)
-
-    说明：
-    - nodriver 不同版本的 evaluate 参数兼容性可能不同；
-    - 某些版本不支持 await_promise；
-    - 所以这里先尝试带 await_promise，再在 TypeError 时降级。
-    """
-    try:
-        value = await tab.evaluate(js, await_promise=await_promise)
-        return True, value
-    except TypeError:
-        try:
-            value = await tab.evaluate(js)
-            return True, value
-        except Exception as e:
-            return False, repr(e)
-    except Exception as e:
-        return False, repr(e)
-
-
 async def collect_page_diagnostics(browser) -> dict[str, Any]:
-    """
-    收集当前页面诊断信息。
-
-    用于判断：
-    - 是否真的打开了 YouTube；
-    - 是否进入 chrome-error://chromewebdata/；
-    - 是否被代理拦截；
-    - 是否出现 consent/captcha/access denied 页面；
-    - ytcfg / WebPoClient 为什么不可用。
-    """
+    """读取与插件一致的页面状态。未创建标签页时不尝试执行脚本。"""
     tab = getattr(browser, "main_tab", None)
-
     if tab is None:
-        return {
-            "error": "browser.main_tab is None",
-        }
-
-    async def _eval(js: str) -> Any:
-        ok, value = await safe_evaluate(tab, js)
-        return value if ok else f"<evaluate failed: {value}>"
-
-    return {
-        "href": await _eval("location.href"),
-        "title": await _eval("document.title"),
-        "readyState": await _eval("document.readyState"),
-        "ytcfg_exists": await _eval(
-            "!!window.top['ytcfg'] && typeof window.top['ytcfg'].get === 'function'"
-        ),
-        "webpo_exists": await _eval(
-            "!!window.top['havuokmhhs-0']?.bevasrs?.wpc"
-        ),
-        "bg_st_hr_enabled": await _eval(
-            "!window.top['ytcfg']?.get('EXPERIMENT_FLAGS') "
-            "|| !!ytcfg.get('EXPERIMENT_FLAGS')?.bg_st_hr"
-        ),
-        "body_preview": await _eval(
-            "document.body ? document.body.innerText.slice(0, 1000) : ''"
-        ),
-    }
+        return {"error": "browser.main_tab is None"}
+    return await wpc_browser.collect_page_diagnostics(tab)
 
 
 def log_page_diagnostics(
@@ -313,23 +257,8 @@ def log_page_diagnostics(
     prefix: str,
     diagnostics: dict[str, Any],
 ) -> None:
-    """
-    打印页面诊断信息。
-
-    说明：
-    - body_preview 只截取前 1000 字符；
-    - 主要用于快速判断是否进入 chrome-error、YouTube 正常页、验证码页、代理错误页等。
-    """
-    logger.warning(
-        f"{prefix} "
-        f"href={diagnostics.get('href')!r}; "
-        f"title={diagnostics.get('title')!r}; "
-        f"readyState={diagnostics.get('readyState')!r}; "
-        f"ytcfg_exists={diagnostics.get('ytcfg_exists')!r}; "
-        f"webpo_exists={diagnostics.get('webpo_exists')!r}; "
-        f"bg_st_hr_enabled={diagnostics.get('bg_st_hr_enabled')!r}; "
-        f"body_preview={diagnostics.get('body_preview')!r}"
-    )
+    """按插件的脱敏格式输出就绪信息，避免测试日志包含页面地址和正文。"""
+    logger.warning(f"{prefix} {wpc_browser._format_page_diagnostics(diagnostics)}")
 
 
 async def wait_browser_state(
@@ -483,7 +412,7 @@ async def test_browser_get(
     - 所以后续必须通过 collect_page_diagnostics() 检查 href / body / ytcfg / WebPoClient。
     """
     try:
-        logger.info(f"[browser-get] opening url={url!r}, timeout={timeout_seconds}s")
+        logger.info(f"[browser-get] opening page, timeout={timeout_seconds}s")
 
         await asyncio.wait_for(
             browser.get(url),
@@ -528,7 +457,7 @@ async def wait_document_ready(
     deadline = started_at + timeout_seconds
 
     while time.monotonic() < deadline:
-        ok, value = await safe_evaluate(tab, "document.readyState")
+        ok, value = await wpc_browser._safe_evaluate(tab, "document.readyState")
 
         logger.info(
             f"[document-ready] ok={ok}, readyState={value!r}, "
@@ -579,7 +508,7 @@ async def wait_ytcfg_available(
     js = "!!window.top['ytcfg'] && typeof window.top['ytcfg'].get === 'function'"
 
     while time.monotonic() < deadline:
-        ok, value = await safe_evaluate(tab, js)
+        ok, value = await wpc_browser._safe_evaluate(tab, js)
 
         logger.info(
             f"[ytcfg] ok={ok}, exists={value!r}, "
@@ -610,50 +539,22 @@ async def wait_webpo_client(
     timeout_seconds: float = 60.0,
     interval_seconds: float = 1.0,
 ) -> bool:
-    """
-    等待 WebPoClient 出现。
-
-    当前 WPC 使用固定路径：
-        window.top['havuokmhhs-0']?.bevasrs?.wpc
-
-    与生产逻辑保持一致。
-    """
+    """复用插件就绪检查，保留手测命令行指定的等待和采样间隔。"""
     tab = getattr(browser, "main_tab", None)
-
     if tab is None:
         logger.error("[webpo] browser.main_tab is None")
         return False
 
-    started_at = time.monotonic()
-    deadline = started_at + timeout_seconds
-
-    webpo_js = "!!window.top['havuokmhhs-0']?.bevasrs?.wpc"
-
-    bg_st_hr_js = (
-        "!window.top['ytcfg']?.get('EXPERIMENT_FLAGS') "
-        "|| !!ytcfg.get('EXPERIMENT_FLAGS')?.bg_st_hr"
-    )
-
-    while time.monotonic() < deadline:
-        ok_webpo, webpo_exists = await safe_evaluate(tab, webpo_js)
-        ok_exp, bg_st_hr_enabled = await safe_evaluate(tab, bg_st_hr_js)
-        ok_ready, ready_state = await safe_evaluate(tab, "document.readyState")
-        ok_href, href = await safe_evaluate(tab, "location.href")
-
-        logger.info(
-            "[webpo] "
-            f"webpo_ok={ok_webpo}, webpo_exists={webpo_exists!r}, "
-            f"bg_st_hr_ok={ok_exp}, bg_st_hr_enabled={bg_st_hr_enabled!r}, "
-            f"ready_ok={ok_ready}, readyState={ready_state!r}, "
-            f"href_ok={ok_href}, href={href!r}, "
-            f"elapsed={time.monotonic() - started_at:.2f}s"
+    try:
+        ready = await wpc_browser.get_webpo_client_path(
+            tab, logger, timeout_seconds=timeout_seconds, interval_seconds=interval_seconds,
         )
-
-        if ok_webpo and webpo_exists is True:
-            logger.info("[webpo] WebPoClient is available")
-            return True
-
-        await asyncio.sleep(interval_seconds)
+    except WebPoClientUnavailable as exc:
+        logger.error(f"[webpo] {exc}")
+        return False
+    if ready:
+        logger.info("[webpo] WebPoClient is available")
+        return True
 
     logger.warning(f"[webpo] timeout after {timeout_seconds}s")
 
@@ -722,7 +623,7 @@ async def test_webpo_mint(
         try:
             logger.info(
                 f"[mint] trying WebPoClient.mws, tries={tries}, "
-                f"remaining={remaining:.2f}s, content_binding={content_binding!r}"
+                f"remaining={remaining:.2f}s"
             )
 
             value = await asyncio.wait_for(
@@ -758,7 +659,6 @@ async def test_webpo_mint(
 
             return False
 
-        logger.info(f"[mint] result={value!r}")
 
         if value and value != "backoff":
             logger.info(f"[mint] success, token_length={len(str(value))}")
@@ -772,43 +672,9 @@ async def test_webpo_mint(
 
 
 async def test_tab_evaluate(browser, *, logger: SimpleLogger) -> None:
-    """
-    测试 main_tab.evaluate 是否可用，并输出基础页面信息。
-
-    说明：
-    - 这个函数不参与成功/失败判断；
-    - 只用于测试过程中的辅助诊断。
-    """
-    tab = getattr(browser, "main_tab", None)
-
-    if tab is None:
-        logger.error("[evaluate] browser.main_tab is None, cannot evaluate")
-        return
-
-    checks = [
-        ("document.readyState", "document.readyState"),
-        ("location.href", "location.href"),
-        ("document.title", "document.title"),
-        ("navigator.userAgent", "navigator.userAgent"),
-        ("ytcfg_exists", "!!window.top['ytcfg'] && typeof window.top['ytcfg'].get === 'function'"),
-        ("webpo_client_exists", "!!window.top['havuokmhhs-0']?.bevasrs?.wpc"),
-        (
-            "bg_st_hr_enabled",
-            "!window.top['ytcfg']?.get('EXPERIMENT_FLAGS') || !!ytcfg.get('EXPERIMENT_FLAGS')?.bg_st_hr",
-        ),
-        (
-            "body_preview",
-            "document.body ? document.body.innerText.slice(0, 300) : ''",
-        ),
-    ]
-
-    for name, js in checks:
-        ok, value = await safe_evaluate(tab, js)
-
-        if ok:
-            logger.info(f"[evaluate] {name} = {value!r}")
-        else:
-            logger.error(f"[evaluate] {name} failed: {value}")
+    """仅记录基础就绪状态，诊断失败不改变后续步骤的判定。"""
+    diagnostics = await collect_page_diagnostics(browser)
+    log_page_diagnostics(logger=logger, prefix="[evaluate]", diagnostics=diagnostics)
 
 
 def build_config(
@@ -868,19 +734,6 @@ def build_config(
     return config, needs_extension_activation
 
 
-def is_chrome_error_page(diagnostics: dict[str, Any]) -> bool:
-    """
-    判断当前页面是否是 Chrome 错误页。
-
-    说明：
-    - browser.get() 成功后仍可能进入 chrome-error://chromewebdata/；
-    - 这种情况必须视为失败；
-    - 否则后续等待 ytcfg/WebPoClient 会浪费时间。
-    """
-    href = str(diagnostics.get("href") or "")
-    return href.startswith("chrome-error://")
-
-
 async def main_async(args) -> int:
     """
     测试主流程。
@@ -911,10 +764,8 @@ async def main_async(args) -> int:
     logger.info(f"browser_path={args.browser_path}")
     logger.info(f"proxy={mask_proxy_url(args.proxy)}")
     logger.info(f"proxy_auth_mode={args.proxy_auth_mode}")
-    logger.info(f"url={args.url}")
     logger.info(f"keep_profile={args.keep_profile}")
     logger.info(f"mint_test={args.mint_test}")
-    logger.info(f"content_binding={args.content_binding}")
 
     browser_path = pathlib.Path(args.browser_path)
 
@@ -1013,7 +864,7 @@ async def main_async(args) -> int:
             logger.error("========== WPC browser boot test FAILED browser.get ==========")
             return 4
 
-        if is_chrome_error_page(diagnostics):
+        if wpc_browser._is_chrome_error_page(diagnostics):
             logger.error(
                 "========== WPC browser boot test FAILED chrome-error page =========="
             )

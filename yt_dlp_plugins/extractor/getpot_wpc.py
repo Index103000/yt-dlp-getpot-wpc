@@ -37,7 +37,7 @@ from yt_dlp_plugins.extractor.wpc_cache import (
     put_youtube_session_data,
     set_youtube_session_data_locked,
 )
-from yt_dlp_plugins.extractor.wpc_exceptions import WPCRejectedRequest, WPCError
+from yt_dlp_plugins.extractor.wpc_exceptions import WPCRejectedRequest, WPCError, WebPoClientUnavailable
 from yt_dlp_plugins.extractor.wpc_paths import ensure_wpc_cache_dir
 from yt_dlp_plugins.extractor.wpc_runtime_config import WPC_RUNTIME_CONFIG
 
@@ -666,10 +666,7 @@ class WPCPTP(PoTokenProvider):
             )
             return session_data
 
-        self.logger.debug(
-            f'Cache miss for {request.context.value} PO Token. '
-            f'content_binding={content_binding}'
-        )
+        self.logger.debug(f'Cache miss for {request.context.value} PO Token')
         return None
 
     def _mint_and_write_cache(
@@ -729,20 +726,19 @@ class WPCPTP(PoTokenProvider):
             # - 下层判断不应该启动浏览器。
             raise
 
-        except WPCError:
-            # WPCError 是内部执行失败。
-            # 继续走高成本失败分类，必要时记录冷却。
-            raise
-
         except Exception as e:
+            # 业务异常也必须进入失败统计。请求被主动拒绝的情形已在上方排除。
             reason = repr(e)
-            failure_type = _classify_expensive_failure(reason)
+            failure_type = (
+                EXPENSIVE_FAILURE_WEBPO_CLIENT_NOT_FOUND
+                if isinstance(e, WebPoClientUnavailable) else _classify_expensive_failure(reason)
+            )
 
             if failure_type != EXPENSIVE_FAILURE_NONE:
                 _record_expensive_failure(
                     key=failure_key,
                     failure_type=failure_type,
-                    reason=reason,
+                    reason=failure_type,
                 )
 
                 self.logger.debug(
@@ -750,10 +746,11 @@ class WPCPTP(PoTokenProvider):
                     f'failure_type={failure_type}; '
                     f'window_seconds={WPC_RUNTIME_CONFIG.expensive_failure_window_seconds}; '
                     f'max_attempts={WPC_RUNTIME_CONFIG.expensive_failure_max_attempts}; '
-                    f'cooldown_seconds={WPC_RUNTIME_CONFIG.expensive_failure_cooldown_seconds}; '
-                    f'reason={_short_reason(reason)}'
+                    f'cooldown_seconds={WPC_RUNTIME_CONFIG.expensive_failure_cooldown_seconds}'
                 )
 
+            if isinstance(e, WPCError):
+                raise
             raise WPCError(
                 f'Failed to mint PO Token via WPC browser: {_short_reason(reason)}'
             ) from e
@@ -761,7 +758,7 @@ class WPCPTP(PoTokenProvider):
         _clear_expensive_failure(failure_key)
 
         self.logger.trace(
-            f'Retrieved {request.context.value} PO Token: {po_token}'
+            f'Retrieved {request.context.value} PO Token'
         )
 
         youtube_session_data = put_youtube_session_data(
