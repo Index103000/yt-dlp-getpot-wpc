@@ -1,10 +1,16 @@
 # WebPoClient PO Token Provider
 
-## chrome 定制分支
+## 分支与发布
+
+- 日常开发和隔离验证在 [develop](https://github.com/Index103000/yt-dlp-getpot-wpc/tree/develop) 进行。该分支已保留上次验证中的浏览器启动和诊断修复。
+- [release](https://github.com/Index103000/yt-dlp-getpot-wpc/tree/release) 是供节点跟踪的发布分支。完整验收通过并决定发布后，才将已验证的提交合入该分支。WPC 是否启用由节点插件清单决定。
+- 原 `chrome` 分支保留历史，停止更新。已有节点不会因新建分支而自动切换来源。版本号中的 `+chrome.1` 是定制包标识。
+
+## 当前验证状态
 
 **2026-12-31 更新　暂不启用 WPC，继续使用 bgutil。** Web 访客会话的端到端验证未通过。浏览器可以启动，但页面上的 WebPoClient 未能就绪。详见[本次对照结果](#wpc-readiness)。
 
-当前版本为 `1.1.2+chrome.1`：在本分支原有实现上移植官方 1.1.2 的兼容性修正，
+定制版 `1.1.2+chrome.1` 已移植上游 1.1.2 的兼容性修正，
 并尝试官方 [PR #25](https://github.com/coletdjnz/yt-dlp-getpot-wpc/pull/25) 提议的 `nodriver==0.50.99`。
 该 PR 尚未合并；这里的版本号明确区别于 PyPI 官方 1.1.2。
 
@@ -21,7 +27,7 @@ WebPoClient 查找与 `mws(...)` 调用、内容绑定和 `web_safari` 的 video
 运行要求：Python >=3.10、yt-dlp >=2025.09.26、nodriver 0.50.99、psutil，以及可运行的 Chromium。
 `browser_path` 必须显式指定。运行时 Provider 的名称仍是 `wpc`，默认偏好值仍为 -100，属于兜底提供方。
 
-在本仓库根目录安装定制版，不要用 PyPI 官方包覆盖它：
+在本仓库的 `develop` 分支根目录执行以下命令，将定制版安装到本地开发环境。
 
 ```bash
 uv sync --no-editable
@@ -87,7 +93,9 @@ Supports:
 
 Chrome or Chromium must be installed.
 
-### pip/pipx（仅上游官方版，不保留 chrome 定制）
+### pip/pipx
+
+以下命令只安装上游官方包。开发本仓库的定制版请按[当前验证状态](#当前验证状态)中的本地安装说明操作。
 
 ```
 pipx inject yt-dlp yt-dlp-getpot-wpc
